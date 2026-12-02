@@ -19,7 +19,7 @@
 | GitHub 页面、Git 传输与 Release 文件 | `GitHub Control` / `GitHub Download` | 按域名分别进入健康 fallback 或延迟选择组；STT / ByWave |
 | `api.github.com` | `GitHub API` | STT / ByWave；独立配额检查器维护 select 组 |
 | 包管理器、IDE、SDK、容器及构建工具 | `Package Download` / `Download` | STT / ByWave，保留 ByWave 下载候选 |
-| YouTube 等视频与社交媒体 | `Streaming` / `Social` | 当前使用 STT / ByWave 的健康 fallback；吞吐量准入在现场关闭 |
+| YouTube、X、Instagram | `Streaming` / `Social` / `Instagram` | 按平台比较真实视频吞吐，优先使用复测胜出的节点，保留 STT / ByWave 健康回退 |
 | 私网、国内规则与其他流量 | `DIRECT` / 对应规则组 | 依规则顺序处理；未命中其他规则且没有域名的连接在当前部署中直连 |
 
 分流由 [`mihomo-policy-overlay`](automation/sbin/mihomo-policy-overlay) 生成。开发下载默认域名在 [`route-defaults.yaml`](automation/policy/route-defaults.yaml)，当前公开策略段在 [`global-routing.example.yaml`](automation/policy/global-routing.example.yaml)。私有清单可按条目覆盖默认表；显式下载规则先于较宽的 AI 聊天域名规则。
@@ -123,7 +123,7 @@ ip rule show
 | `mihomo-dnsmasq-guard.timer` | 每 30 秒检查客户端解析入口与实际 DNS 上游，附带随机延迟 |
 | `mihomo-github-api-guard.timer` | 启动 30 秒后首跑，完成后间隔 60 秒检查 API 配额 |
 | `mihomo-subscription-update.timer` | 启动 1 分钟后首跑，每 10 分钟检查是否到期；成功后排 48 小时，失败按重试策略处理 |
-| `mihomo-media-guard.timer` | 启动 2 分钟后、完成后间隔 1 分钟唤醒；当前私有策略关闭吞吐量准入 |
+| `mihomo-media-guard.timer` | 启动 2 分钟后、完成后间隔 1 分钟唤醒；按私有策略分别比较 X、YouTube、Instagram 媒体吞吐 |
 | `mihomo-watch.timer` | 启动 90 秒后、每 2 分钟巡检单元、硬件资源和上游链路 |
 | `mosdns-healthcheck.timer` | 启动 30 秒后、每分钟检查 MosDNS |
 | `mosdns-rules-update.timer` | 每日 04:20 更新规则，随机延迟最多 30 分钟 |
@@ -150,7 +150,7 @@ ip rule show
 
 | 内容 | 维护位置与校验方式 |
 |---|---|
-| 运行机制 | `automation/sbin/` 的 32 个脚本、`automation/systemd/` 的 44 个文件，以及 journal / NetworkManager 配套文件；发布清单校验安装目标的内容和权限 |
+| 运行机制 | `automation/sbin/` 的 34 个脚本、`automation/systemd/` 的 44 个文件，以及 journal / NetworkManager 配套文件；发布清单校验安装目标的内容和权限 |
 | 策略与网络模板 | `automation/policy/`、`automation/etc/`、`automation/env/`；安装器保留已有私有配置，模板更新不代表现场自动跟随 |
 | 核心 | [`core/upstream.json`](core/upstream.json) 固定上游提交，补丁与构建方式在 [`core/README.md`](core/README.md)；要求 `with_gvisor` 和 `mihomo-budget-v1` 协议 |
 | 现场私有输入 | `/etc/mihomo/adaptive/capabilities.yaml`、订阅与凭据、网络身份、节点池及配置覆写；不上传公开仓库 |

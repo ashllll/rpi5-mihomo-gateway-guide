@@ -38,6 +38,19 @@ media_admission:
       sample_url: https://media.example.invalid/sample.mp4
       expected_content_type: video/mp4
       extra_patterns: []
+# Throughput preferences keep the complete authorized pool for native failover.
+media_preference:
+  enabled: false
+  sample_bytes: 1048576
+  interval_seconds: 3600
+  timeout_seconds: 18
+  improvement_ratio: 1.5
+  consecutive_wins: 2
+  daily_byte_cap: 402653184
+  profiles:
+    Social: {platform: x}
+    Streaming: {platform: youtube}
+    Instagram: {platform: instagram}
 # Optional private download_routes/video_routes entries override the
 # separately installed route-defaults.yaml by route ID. Missing, null or empty
 # tables inherit defaults; explicit route entries must contain domains.

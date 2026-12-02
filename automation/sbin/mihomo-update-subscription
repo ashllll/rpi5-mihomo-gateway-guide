@@ -115,6 +115,8 @@ snapshot_inputs() {
       /usr/local/sbin/mihomo-measurement-policy \
       /usr/local/sbin/mihomo-media-policy \
       /usr/local/sbin/mihomo-media-guard \
+      /usr/local/sbin/mihomo-media-preference \
+      /usr/local/sbin/mihomo-media-samples \
       "$mihomo_bin"
     do
       [ -n "$input" ] || continue
@@ -154,6 +156,8 @@ snapshot_policy_inputs() {
       /usr/local/sbin/mihomo-measurement-policy \
       /usr/local/sbin/mihomo-media-policy \
       /usr/local/sbin/mihomo-media-guard \
+      /usr/local/sbin/mihomo-media-preference \
+      /usr/local/sbin/mihomo-media-samples \
       "$mihomo_bin"
     do
       [ -n "$input" ] || continue

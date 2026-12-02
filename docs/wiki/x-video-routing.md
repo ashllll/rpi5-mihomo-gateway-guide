@@ -6,12 +6,21 @@
 
 | 业务 | 运行组 | 方式 |
 |---|---|---|
-| YouTube / Instagram | `Streaming` | 原生 `fallback`，可启用独立媒体准入 |
+| YouTube | `Streaming` | 原生 `fallback` |
+| Instagram | `Instagram`（启用吞吐优选）或 `Streaming`（默认） | 与 Streaming 使用同一批授权节点，启用优选时独立排序 |
 | X / Twitter | `Social` | 原生 `fallback`，可启用独立媒体准入 |
 | X 的 `x.ai` / `grok.com` | AI 规则 | 避免被较宽的社交规则抢先匹配 |
 
 域名规则只使用核对过的后缀（`googlevideo.com`、`cdninstagram.com`、`twimg.com` 等），
-`video_routes` 只能指向已有的 `Streaming` / `Social`，不新增应用专属选择层。
+启用吞吐优选后，Instagram 的域名规则指向独立的 Instagram 组。
+
+## 按平台优选节点
+
+私有配置中的 `media_preference.enabled` 开启后，三个组分别有自己的 file provider。每组保留所有授权节点。守护程序用隔离代理对比当前承载节点与一个轮换候选，只向对应平台的公开样本发起有界请求。示例配置每小时比较一次，每次每个出口最多读取 1 MiB 媒体。候选快出至少 50% 后约一分钟复测，连续两次胜出且达到 256 KiB/s 才排到首位。切换后冷却 15 分钟，冷却结束只恢复比较。曾经使用过的节点与其他候选一样参加比较。节点掉线时，原生 fallback 可以直接选择列表中的其他可达节点。
+
+`improvement_ratio` 控制多大的速度差值得切换。比较结果只影响新连接。样本解析失败、登录限制、限流或额度不足时保留可用的原生回退。探测遵循共享尝试次数预算，示例中的 `daily_byte_cap` 每个 UTC 日最多预扣 384 MiB，包含解析视频地址的额度。配置示例在 [capabilities.yaml](../../automation/policy/capabilities.yaml)。
+
+`media_preference` 与下面的 `media_admission` 互斥。前者调整节点顺序，后者按资格限制可用成员。
 
 ## 媒体准入
 

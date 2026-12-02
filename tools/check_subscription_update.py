@@ -152,7 +152,7 @@ def check_case(mode):
             command.chmod(0o755)
         for name in ('mihomo-subscription-candidate', 'mihomo-policy-overlay', 'mihomo-measurement-policy',
                      'mihomo-subscription-normalize', 'mihomo-media-policy', 'mihomo-media-guard',
-                     'mihomo-download-quality'):
+                     'mihomo-media-preference', 'mihomo-media-samples', 'mihomo-download-quality'):
             command = root / 'bin' / name
             code = (REPO / 'automation/sbin' / name).read_text().split('\n', 1)[1]
             prefix = ''

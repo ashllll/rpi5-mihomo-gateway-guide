@@ -16,7 +16,10 @@ NOTICE_PREFIXES = ("注：", "注意：", "剩余流量", "套餐到期", "更�
 IGNORED_TYPES = {"direct", "reject", "reject-drop", "pass", "compatible"}
 
 
-def usable_extra(path: Path) -> list[dict]:
+PREFIX_DIR = Path("/etc/mihomo/secrets/subscriptions.d")
+
+
+def usable_extra(path: Path, source_id: str) -> list[dict]:
     with path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
     proxies = config.get("proxies") if isinstance(config, dict) else None
@@ -26,6 +29,12 @@ def usable_extra(path: Path) -> list[dict]:
         raise SystemExit("extra subscription contains an invalid proxy entry")
     real = [proxy for proxy in proxies if proxy["type"] not in IGNORED_TYPES
             and not str(proxy["name"]).strip().startswith(NOTICE_PREFIXES)]
+    prefix_file = PREFIX_DIR / (Path(source_id).name + ".prefix")
+    if prefix_file.exists():
+        prefix = prefix_file.read_text(encoding="utf-8").rstrip("\n")
+        if not prefix or "\n" in prefix:
+            raise SystemExit("extra subscription name prefix must be one nonempty line")
+        real = [proxy for proxy in real if str(proxy["name"]).startswith(prefix)]
     if not real:
         raise SystemExit("extra subscription does not contain usable proxy nodes")
     return real
@@ -83,7 +92,7 @@ def merge_sources(current_path: Path, subscription_path: Path, manifest_path: Pa
         raise SystemExit("subscription contains duplicate proxy-group names")
 
     for source_id, source_path, _fresh in extra_sources:
-        real_proxies = copy.deepcopy(usable_extra(Path(source_path)))
+        real_proxies = copy.deepcopy(usable_extra(Path(source_path), source_id))
         old_names = [proxy.get("name") for proxy in real_proxies]
         if any(not name for name in old_names) or len(set(old_names)) != len(old_names):
             raise SystemExit(f"{source_id} contains invalid or duplicate proxy names")
@@ -149,7 +158,7 @@ def main() -> None:
         build.add_argument(name, type=Path)
     args = parser.parse_args()
     if args.command == "validate-extra":
-        usable_extra(args.source)
+        usable_extra(args.source, args.source.stem)
     else:
         prepare(args.current, args.subscription, args.extras, args.destination, args.status)
 

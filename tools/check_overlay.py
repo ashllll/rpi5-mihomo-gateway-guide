@@ -290,6 +290,81 @@ def check_dns_policy_prune(directory: Path) -> None:
               "valid BWB Backup nameserver was dropped")
 
 
+def check_media_preference(directory: Path) -> None:
+    directory.mkdir()
+    source, manifest_path = build_fixture(directory, MANIFEST_OVERLAY, ALL_NODES)
+    manifest = yaml.safe_load(manifest_path.read_text())
+    manifest['media_admission'] = {'enabled': False}
+    manifest['media_preference'] = {'enabled': True}
+    manifest['measurement'] = {
+        'enabled': True, 'native_budget': True, 'native_interval_seconds': 180,
+        'accounts': {'fixture': {'prefixes': ['Example | ', 'STT | ', 'ByWave | ',
+                                             'BWB | ', 'InfraAPI | ', 'GLaDOS | '],
+                                 'native_probes_per_hour': 100000}},
+    }
+    manifest_path.write_text(yaml.safe_dump(manifest))
+    first, repeated, refreshed, disabled = [directory / (name + '.yaml')
+                                          for name in ('first', 'repeat', 'refresh', 'disabled')]
+    for before, after in ((source, first), (first, repeated)):
+        result = run_overlay(before, manifest_path, after)
+        check(result.returncode == 0, f'preference overlay failed: {result.stderr[:400]}')
+        if result.returncode:
+            return
+    check(first.read_bytes() == repeated.read_bytes(), 'preference regeneration is not idempotent')
+    config = yaml.safe_load(first.read_text())
+    groups = {group['name']: group for group in config['proxy-groups']}
+    owners = [groups[name]['use'][0] for name in ('Social', 'Streaming', 'Instagram')]
+    check(len(set(owners)) == 3, 'media platforms share a mutable provider owner')
+    for group_name, owner in zip(('Social', 'Streaming', 'Instagram'), owners):
+        spec = config['proxy-providers'][owner]
+        check(spec['type'] == 'file' and groups[group_name]['type'] == 'fallback',
+              f'{group_name} lost native ordered file fallback')
+        check(spec['x-media-preference']['candidates'] == MANIFEST_OVERLAY['media_nodes'],
+              f'{group_name} expanded or dropped authorized media candidates')
+        check([node['name'] for node in spec['payload']] == MANIFEST_OVERLAY['media_nodes'],
+              f'{group_name} has no full initial fallback payload')
+    for suffix in ('instagram.com', 'cdninstagram.com', 'instagr.am'):
+        check(f'DOMAIN-SUFFIX,{suffix},Instagram' in config['rules'], 'Instagram route missing')
+        check(f'DOMAIN-SUFFIX,{suffix},Streaming' not in config['rules'], 'old Instagram route retained')
+    for rule in ('DOMAIN-SUFFIX,youtube.com,Streaming', 'DOMAIN-SUFFIX,x.com,Social',
+                 'DOMAIN-SUFFIX,grok.com,Research + AI'):
+        check(rule in config['rules'], f'preference changed unrelated route: {rule}')
+    # Subscription regeneration must bind the new node definitions, never stale payloads.
+    rename = {name: name + ' refreshed' for name in ALL_NODES}
+    current = copy.deepcopy(config)
+    for node in current['proxies']:
+        node['name'] = rename[node['name']]
+    for key, names in manifest['overlay'].items():
+        manifest['overlay'][key] = [rename[name] for name in names]
+    manifest_path.write_text(yaml.safe_dump(manifest))
+    repeated.write_text(yaml.safe_dump(current))
+    result = run_overlay(repeated, manifest_path, refreshed)
+    check(result.returncode == 0, f'preference subscription refresh failed: {result.stderr[:400]}')
+    if result.returncode:
+        return
+    updated = yaml.safe_load(refreshed.read_text())
+    new_owners = {name: spec for name, spec in updated['proxy-providers'].items()
+                  if 'x-media-preference' in spec}
+    check(set(owners).isdisjoint(new_owners), 'refresh retained stale preference generation')
+    check(all(spec['x-media-preference']['candidates'] == manifest['overlay']['media_nodes']
+              for spec in new_owners.values()), 'refresh used old media identities')
+    manifest['media_preference']['enabled'] = False
+    manifest_path.write_text(yaml.safe_dump(manifest))
+    result = run_overlay(refreshed, manifest_path, disabled)
+    check(result.returncode == 0, f'preference disable failed: {result.stderr[:400]}')
+    if result.returncode:
+        return
+    restored = yaml.safe_load(disabled.read_text())
+    check('Instagram' not in {group['name'] for group in restored['proxy-groups']},
+          'disable retained generated Instagram group')
+    check(not any('x-media-preference' in spec for spec in restored['proxy-providers'].values()),
+          'disable retained generated preference providers')
+    check(not any(rule.endswith(',Instagram') for rule in restored['rules']),
+          'disable left dangling Instagram routes')
+    check('DOMAIN-SUFFIX,instagram.com,Streaming' in restored['rules'],
+          'disable did not restore Instagram to Streaming')
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as raw:
         directory = Path(raw)
@@ -565,6 +640,7 @@ def main() -> int:
         )
         check_renamed_pattern_pools(directory / 'renamed-patterns')
         check_dns_policy_prune(directory / 'dns-policy')
+        check_media_preference(directory / 'media-preference')
 
     if FAILURES:
         print("policy overlay checks FAILED")

@@ -325,5 +325,85 @@ class MediaPolicyTests(unittest.TestCase):
                          ['Node B', 'Node A'])
 
 
+class MediaPreferencePolicyTests(unittest.TestCase):
+    def config(self):
+        value = config()
+        streaming = copy.deepcopy(value['proxy-groups'][1])
+        streaming['name'] = 'Instagram'
+        value['proxy-groups'].append(streaming)
+        return value
+
+    def manifest(self):
+        return {'media_preference': {'enabled': True},
+                'measurement': {'enabled': True, 'native_budget': True,
+                                'native_interval_seconds': 120}}
+
+    def test_three_exclusive_file_owners_keep_all_permitted_candidates(self):
+        value, capabilities = self.config(), self.manifest()
+        before = copy.deepcopy(value)
+        POLICY['configure_preference'](value, capabilities)
+        self.assertEqual(len(value['proxy-providers']), 3)
+        for group, original in zip(value['proxy-groups'], before['proxy-groups']):
+            owner = group['use'][0]
+            spec = value['proxy-providers'][owner]
+            self.assertTrue(POLICY['preference_owned_provider'](owner, spec))
+            self.assertEqual(spec['x-media-preference']['candidates'], original['proxies'])
+            self.assertEqual([n['name'] for n in spec['payload']], original['proxies'])
+            self.assertEqual(POLICY['preference_candidate_nodes'](value, spec), spec['payload'])
+            self.assertEqual(group['type'], 'fallback')
+            self.assertEqual(group['empty-fallback'], 'REJECT')
+            self.assertNotIn('proxies', group)
+            self.assertNotIn('filter', group)
+            self.assertEqual(spec['health-check']['interval'], 120)
+        once = copy.deepcopy(value)
+        POLICY['configure_preference'](value, capabilities)
+        self.assertEqual(value, once)
+        POLICY['configure_preference'](value, {})
+        self.assertNotIn('proxy-providers', value)
+        for group, original in zip(value['proxy-groups'], before['proxy-groups']):
+            self.assertEqual(group['proxies'], original['proxies'])
+
+    def test_instagram_cannot_expand_the_final_streaming_pool(self):
+        value = self.config()
+        value['proxy-groups'][1]['proxies'] = ['Node B']
+        value['proxy-groups'][2]['proxies'] = ['Node A', 'Node C']
+        POLICY['configure_preference'](value, self.manifest())
+        group = next(g for g in value['proxy-groups'] if g['name'] == 'Instagram')
+        owner = value['proxy-providers'][group['use'][0]]
+        self.assertEqual(owner['x-media-preference']['candidates'], ['Node B'])
+        self.assertEqual([node['name'] for node in owner['payload']], ['Node B'])
+
+    def test_generation_binds_definition_and_tampering_is_rejected(self):
+        value = self.config()
+        POLICY['configure_preference'](value, self.manifest())
+        owner, spec = next(iter(value['proxy-providers'].items()))
+        altered = copy.deepcopy(spec)
+        altered['payload'][0]['server'] = '192.0.2.199'
+        self.assertFalse(POLICY['preference_owned_provider'](owner, altered))
+        value['proxies'][0]['password'] = 'fixture-changed'
+        with self.assertRaises(ValueError):
+            POLICY['preference_candidate_nodes'](value, spec)
+
+    def test_native_budget_accounts_for_all_three_provider_pools(self):
+        value, capabilities = self.config(), self.manifest()
+        value['proxy-groups'][2]['url'] = 'https://instagram.example.invalid/check'
+        capabilities['measurement']['accounts'] = {
+            'fixture': {'prefixes': ['Node '], 'native_probes_per_hour': 180}}
+        POLICY['configure_preference'](value, capabilities)
+        measurement = runpy.run_path(str(ROOT / 'automation/sbin/mihomo-measurement-policy'))
+        measurement['configure_measurement'](value, capabilities)
+        self.assertEqual(len(value['proxy-providers']), 3)
+        capabilities['measurement']['accounts']['fixture']['native_probes_per_hour'] = 179
+        with self.assertRaisesRegex(ValueError, 'exceeds account budget'):
+            measurement['configure_measurement'](value, capabilities)
+
+    def test_preference_refuses_admission_or_missing_native_budget(self):
+        for change in ({'media_admission': {'enabled': True}},
+                       {'measurement': {'enabled': False}},
+                       {'media_preference': {'enabled': 'yes'}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                POLICY['configure_preference'](self.config(), {**self.manifest(), **change})
+
+
 if __name__ == '__main__':
     unittest.main()

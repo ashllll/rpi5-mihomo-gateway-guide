@@ -266,7 +266,7 @@ def configure_measurement(config: dict, capabilities: dict) -> None:
             continue
         if not isinstance(url, str) or not url:
             raise ValueError('native provider requires an explicit check URL')
-        if 'x-media-admission' not in spec:
+        if 'x-media-admission' not in spec and 'x-media-preference' not in spec:
             health['interval'] = max(interval, int(health.get('interval', interval)))
         elif type(health.get('interval')) is not int or health['interval'] <= 0:
             raise ValueError('invalid media provider health interval')
@@ -279,6 +279,9 @@ def configure_measurement(config: dict, capabilities: dict) -> None:
             # Plan against every eligible leaf, even while the admitted file is empty.
             # Definitions come from this subscription, never an old provider payload.
             payload = media['candidate_nodes'](config, spec)
+        elif 'x-media-preference' in spec:
+            media = runpy.run_path(str(Path(__file__).with_name('mihomo-media-policy')))
+            payload = media['preference_candidate_nodes'](config, spec)
         if not payload:
             raise ValueError('native budget requires resolved provider payload')
         for node in payload:

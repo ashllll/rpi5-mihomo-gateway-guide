@@ -197,7 +197,7 @@ else:
             path.chmod(0o755)
         for name in ('mihomo-subscription-candidate', 'mihomo-policy-overlay', 'mihomo-measurement-policy',
                      'mihomo-subscription-normalize', 'mihomo-media-policy', 'mihomo-media-guard',
-                     'mihomo-download-quality'):
+                     'mihomo-media-preference', 'mihomo-media-samples', 'mihomo-download-quality'):
             original = ROOT / 'automation/sbin' / name
             if not original.exists():
                 continue

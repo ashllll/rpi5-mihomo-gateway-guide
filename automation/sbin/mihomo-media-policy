@@ -326,6 +326,115 @@ def candidate_nodes(config: dict, spec: dict) -> list[dict]:
     return result
 
 
+def preference_owned_provider(name: str, spec: dict) -> bool:
+    """Recognize an exclusive ordered media provider by its complete identity."""
+    if not isinstance(name, str) or not isinstance(spec, dict):
+        return False
+    metadata = spec.get('x-media-preference')
+    if (not isinstance(metadata, dict) or set(metadata) != {'group', 'generation', 'candidates'}
+            or metadata.get('group') not in {'Social', 'Streaming', 'Instagram'}
+            or spec.get('type') != 'file'
+            or spec.get('path') != './providers/' + name + '.yaml'):
+        return False
+    payload, health = spec.get('payload'), spec.get('health-check')
+    if (not isinstance(payload, list) or not payload or not isinstance(health, dict)
+            or not isinstance(metadata.get('candidates'), list)):
+        return False
+    try:
+        nodes = [_helpers()['normalized_node'](node) for node in payload]
+        names = [node['name'] for node in nodes]
+        generation = _digest({'group': metadata['group'], 'health': health, 'candidates': nodes})
+        return (len(set(names)) == len(names) and metadata['candidates'] == names
+                and metadata['generation'] == generation
+                and name == 'media-preference-' + generation[:16])
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def preference_candidate_nodes(config: dict, spec: dict) -> list[dict]:
+    """Resolve preference candidates against the current subscription definitions."""
+    owner = next((name for name, value in config.get('proxy-providers', {}).items()
+                  if value is spec), None)
+    if owner is None or not preference_owned_provider(owner, spec):
+        raise ValueError('media preference provider identity is invalid')
+    nodes = _helpers()['definitions']({'proxies': config.get('proxies', [])})
+    names = spec['x-media-preference']['candidates']
+    if any(name not in nodes for name in names):
+        raise ValueError('media preference candidate is missing')
+    current = [nodes[name] for name in names]
+    if current != spec['payload']:
+        raise ValueError('media preference candidate definition changed')
+    return copy.deepcopy(current)
+
+
+def configure_preference(config: dict, manifest: dict) -> None:
+    """Give each media platform its own ordered file provider and native fallback."""
+    policy = manifest.get('media_preference', {})
+    if not isinstance(policy, dict) or type(policy.get('enabled', False)) is not bool:
+        raise ValueError('media_preference.enabled must be boolean')
+    enabled = policy.get('enabled', False)
+    admission = manifest.get('media_admission', {})
+    if enabled and isinstance(admission, dict) and admission.get('enabled') is True:
+        raise ValueError('media preference and media admission cannot both be enabled')
+    providers = config.setdefault('proxy-providers', {})
+    if not isinstance(providers, dict):
+        raise ValueError('proxy-providers must be a mapping')
+    owned = {name: spec for name, spec in providers.items()
+             if preference_owned_provider(name, spec)}
+    current = {node.get('name') for node in config.get('proxies', []) if isinstance(node, dict)}
+    for group in config.get('proxy-groups', []):
+        references = group.get('use', [])
+        matches = [name for name in references if name in owned]
+        if not matches:
+            continue
+        if len(references) != 1 or group.get('proxies') or group.get('filter'):
+            raise ValueError('mixed media preference ownership')
+        previous = owned[matches[0]]
+        group['proxies'] = [name for name in previous['x-media-preference']['candidates']
+                            if name in current] or ['REJECT']
+        group.pop('use', None)
+        group.update({key: previous['health-check'][key]
+                      for key in ('url', 'expected-status', 'timeout', 'interval', 'lazy')})
+    for name in owned:
+        providers.pop(name)
+    if enabled:
+        measurement = manifest.get('measurement', {})
+        if (not isinstance(measurement, dict) or measurement.get('enabled') is not True
+                or measurement.get('native_budget') is not True):
+            raise ValueError('media preference requires the enabled native budget contract')
+        native_interval = measurement.get('native_interval_seconds', 900)
+        if type(native_interval) is not int or native_interval <= 0:
+            raise ValueError('invalid native measurement interval')
+        streaming_names, _ = _candidate_definitions(
+            config, _group(config, 'Streaming'), {'extra_patterns': []})
+        for group_name in ('Social', 'Streaming', 'Instagram'):
+            group = _group(config, group_name)
+            if group_name == 'Instagram':
+                group['proxies'] = list(streaming_names)
+            names, nodes = _candidate_definitions(config, group, {'extra_patterns': []})
+            interval = group.get('interval', native_interval)
+            if type(interval) is not int or interval <= 0:
+                raise ValueError('invalid media group health interval')
+            health = {'enable': True, **_group_health(group),
+                      'interval': min(native_interval, interval), 'lazy': False}
+            health['url'] = health['url'].strip()
+            generation = _digest({'group': group_name, 'health': health, 'candidates': nodes})
+            name = 'media-preference-' + generation[:16]
+            if name in providers:
+                raise ValueError('media preference provider identity collision')
+            providers[name] = {
+                'type': 'file', 'path': './providers/' + name + '.yaml',
+                'payload': copy.deepcopy(nodes), 'health-check': health,
+                'x-media-preference': {'group': group_name, 'generation': generation,
+                                       'candidates': names},
+            }
+            group.update(use=[name], type='fallback', **{'empty-fallback': 'REJECT'})
+            for key in ('proxies', 'filter', 'url', 'interval', 'lazy'):
+                group.pop(key, None)
+    if not providers:
+        config.pop('proxy-providers', None)
+
+
 def _settings_value(value: dict) -> dict:
     if not isinstance(value, dict):
         raise ValueError('settings must be a mapping')

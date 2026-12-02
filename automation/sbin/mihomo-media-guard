@@ -18,6 +18,8 @@ HERE = Path(__file__).resolve().parent
 MEDIA = runpy.run_path(str(HERE / 'mihomo-media-policy'))
 MEASUREMENT = runpy.run_path(str(HERE / 'mihomo-measurement-policy'))
 SAMPLER = runpy.run_path(str(HERE / 'mihomo-download-quality'))
+PREFERENCE = runpy.run_path(str(HERE / 'mihomo-media-preference'))
+MEDIA_SAMPLES = runpy.run_path(str(HERE / 'mihomo-media-samples'))
 
 
 def atomic_write(path, data):
@@ -74,6 +76,27 @@ def active_providers(config, manifest):
     if expected != owned:
         raise ValueError('media generation no longer matches current policy or nodes')
     return owned, selected
+
+
+def active_preference(config, manifest):
+    selected = PREFERENCE['settings'](manifest)
+    if selected is None:
+        return {}, None
+    owned = {name: spec for name, spec in config.get('proxy-providers', {}).items()
+             if MEDIA['preference_owned_provider'](name, spec)}
+    by_group = {spec['x-media-preference']['group']: spec for spec in owned.values()}
+    if set(by_group) != set(selected['profiles']):
+        raise ValueError('media preference requires regenerated configuration')
+    for group, spec in by_group.items():
+        provider = next(name for name, value in owned.items() if value is spec)
+        users = [g for g in config.get('proxy-groups', []) if provider in g.get('use', [])]
+        if (len(users) != 1 or users[0].get('name') != group
+                or users[0].get('use') != [provider] or users[0].get('proxies')
+                or users[0].get('filter') or users[0].get('type') != 'fallback'
+                or users[0].get('empty-fallback') != 'REJECT'):
+            raise ValueError('media preference ownership is not exclusive')
+        MEDIA['preference_candidate_nodes'](config, spec)
+    return by_group, selected
 
 
 def load_state(path):
@@ -173,14 +196,31 @@ def provider_payload(nodes):
 
 def run_cycle(args, probe=None):
     inputs = [args.config, args.manifest, Path(__file__), HERE / 'mihomo-media-policy',
-              HERE / 'mihomo-measurement-policy', HERE / 'mihomo-download-quality']
+              HERE / 'mihomo-measurement-policy', HERE / 'mihomo-download-quality',
+              HERE / 'mihomo-media-preference', HERE / 'mihomo-media-samples']
     baseline = {p: p.read_bytes() for p in inputs}
     unchanged = lambda: all(p.read_bytes() == contents for p, contents in baseline.items())
     config = yaml.safe_load(baseline[args.config])
     manifest = yaml.safe_load(baseline[args.manifest])
+    preference_providers, preference_settings = active_preference(config, manifest)
+    preference_result = {'status': 'disabled'}
+    if preference_settings is not None:
+        preference_result = PREFERENCE['run_cycle'](
+            args, config, manifest,
+            {group: MEDIA['preference_candidate_nodes'](config, spec)
+             for group, spec in preference_providers.items()},
+            preference_providers, atomic_write=atomic_write, request=request,
+            probe=SAMPLER, resolve_sample=MEDIA_SAMPLES['resolve_sample'],
+            fetch_sample=MEDIA_SAMPLES['fetch_resolved_sample'],
+            max_requests=MEDIA_SAMPLES['MAX_REQUESTS'],
+            reserve_native=MEASUREMENT['reserve_native'], unchanged=unchanged)
+        if args.check_ready:
+            return preference_result
+        if preference_result['status'] not in {'updated', 'expired'}:
+            return preference_result
     providers, settings = active_providers(config, manifest)
     if not providers:
-        return {'status': 'disabled'}
+        return preference_result
     state = load_state(args.state)
     next_state = {'version': 2, 'profiles': {}}
     probe = probe or SAMPLER['probe_candidate']
@@ -285,6 +325,12 @@ def parse_args(argv=None):
     parser.add_argument('--manifest', type=Path,
                         default=Path(os.environ.get('MIHOMO_CAPABILITIES') or '/etc/mihomo/adaptive/capabilities.yaml'))
     parser.add_argument('--state', type=Path, default=Path('/var/lib/mihomo-media-admission/state.json'))
+    parser.add_argument('--preference-state', type=Path,
+                        default=Path('/var/lib/mihomo-media-admission/preference.json'))
+    parser.add_argument('--prepare-state', type=Path,
+                        default=Path('/var/lib/mihomo-media-admission/prepare-state.json'))
+    parser.add_argument('--prepare-dir', type=Path,
+                        default=Path('/var/lib/mihomo-media-admission/prepare'))
     parser.add_argument('--budget', type=Path, default=Path('/var/lib/mihomo-measurements/quality-budget.json'))
     parser.add_argument('--lock-dir', type=Path, default=Path('/run/lock'))
     parser.add_argument('--mihomo', type=Path, default=Path('/usr/local/bin/mihomo'))
@@ -294,6 +340,7 @@ def parse_args(argv=None):
     parser.add_argument('--valid-for', type=int, default=0)
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--only-node', action='append', default=[])
+    parser.add_argument('--only-group', choices=('Social', 'Streaming', 'Instagram'))
     args = parser.parse_args(argv)
     if args.valid_for < 0:
         parser.error('--valid-for must be nonnegative')

@@ -140,11 +140,19 @@ def _legacy_download_routes(capabilities: dict, defaults: dict) -> dict:
     return migrated
 
 
+def media_preference_enabled(capabilities: dict) -> bool:
+    policy = capabilities.get("media_preference", {})
+    if not isinstance(policy, dict) or type(policy.get("enabled", False)) is not bool:
+        raise ValueError("media_preference.enabled must be boolean")
+    return policy.get("enabled", False)
+
+
 def resolve_route_tables(capabilities: dict, route_defaults: dict) -> dict:
     """Merge private overrides, old profile routes, and packaged route data."""
+    preference = media_preference_enabled(capabilities)
     allowed = {
         "download_routes": DOWNLOAD_ROUTE_GROUPS,
-        "video_routes": VIDEO_ROUTE_GROUPS,
+        "video_routes": VIDEO_ROUTE_GROUPS | ({"Instagram"} if preference else set()),
     }
     result = copy.deepcopy(capabilities)
     for key, groups in allowed.items():
@@ -167,6 +175,8 @@ def resolve_route_tables(capabilities: dict, route_defaults: dict) -> dict:
         effective.update(overrides)
         if set(packaged) - set(effective):
             raise ValueError(f"required {key} routes are missing")
+        if key == "video_routes" and preference:
+            effective["instagram"]["group"] = "Instagram"
         result[key] = effective
     return result
 
@@ -474,6 +484,20 @@ def main() -> None:
     }
     route_defaults = load_route_defaults()
     capabilities = resolve_route_tables(load_capabilities(), route_defaults)
+    preference = media_preference_enabled(capabilities)
+    old_instagram = next((group for group in groups if group.get("name") == "Instagram"), None)
+    if old_instagram is not None:
+        if preference and old_instagram.get("x-media-preference") is not True:
+            raise ValueError("Instagram group conflicts with media preference ownership")
+        if old_instagram.get("x-media-preference") is True and not preference:
+            groups.remove(old_instagram)
+            for group in groups:
+                if isinstance(group.get("proxies"), list):
+                    group["proxies"] = unique(["Streaming" if name == "Instagram" else name
+                                               for name in group["proxies"]])
+            rules = [rule.rsplit(",", 1)[0] + ",Streaming"
+                     if isinstance(rule, str) and rule.endswith(",Instagram") else rule
+                     for rule in rules]
     secondary_nodes = sorted(name for name in nodes if name.startswith("BWB | "))
     infra_nodes = sorted(name for name in nodes if name.startswith("InfraAPI | "))
     stt_download_nodes, bywave_download_nodes, glados_download_nodes = bulk_capable_nodes(
@@ -606,6 +630,14 @@ def main() -> None:
             "expected-status": 204,
         },
     )
+    if preference:
+        streaming = next(group for group in groups if group.get("name") == "Streaming")
+        upsert_group(groups, "Instagram", {
+            **{key: copy.deepcopy(value) for key, value in streaming.items() if key != "name"},
+            "x-media-preference": True,
+            "url": "https://www.instagram.com/robots.txt",
+            "expected-status": 200,
+        })
     upsert_group(
         groups,
         "Social",
@@ -981,7 +1013,8 @@ def main() -> None:
         "DOMAIN-SUFFIX,cursor.com,Research + AI",
         "DOMAIN-SUFFIX,cursor.sh,Research + AI",
         "DOMAIN-SUFFIX,cursorapi.com,Research + AI",
-        *domain_routes(capabilities, "video_routes", "DOMAIN-SUFFIX", {"Streaming", "Social"}),
+        *domain_routes(capabilities, "video_routes", "DOMAIN-SUFFIX",
+                       VIDEO_ROUTE_GROUPS | ({"Instagram"} if preference else set())),
         "DOMAIN-SUFFIX,telegram.org,Telegram",
         "DOMAIN-SUFFIX,t.me,Telegram",
         "DOMAIN-SUFFIX,telegram.me,Telegram",
@@ -1015,6 +1048,13 @@ def main() -> None:
         'DOMAIN-SUFFIX,github.com,GitHub Download',
         'DOMAIN-SUFFIX,ghcr.io,Developer',
     }
+    if preference:
+        instagram_domains = set(route_defaults["video_routes"]["instagram"]["domains"])
+        instagram_domains.update(capabilities["video_routes"]["instagram"]["domains"])
+        retired_rules.update(f"{kind},{domain},{group}"
+                             for kind in ("DOMAIN", "DOMAIN-SUFFIX")
+                             for domain in instagram_domains
+                             for group in VIDEO_ROUTE_GROUPS | {"Instagram"})
     prefix_set = set(direct_prefix) | retired_rules
     normalized_rules = [
         *direct_prefix,
@@ -1040,6 +1080,7 @@ def main() -> None:
     apply_client_routes(config, capabilities, measurement)
     media = runpy.run_path(str(Path(__file__).with_name("mihomo-media-policy")))
     media["configure"](config, capabilities)
+    media["configure_preference"](config, capabilities)
     measurement["configure_measurement"](config, capabilities)
     with open(destination, "w", encoding="utf-8") as stream:
         yaml.safe_dump(

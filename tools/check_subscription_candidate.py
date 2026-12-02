@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -154,6 +155,23 @@ def check_fresh_generation(directory, legacy=False):
 
 
 def main():
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        usable = runpy.run_path(str(COMMAND))['usable_extra']
+        usable.__globals__['PREFIX_DIR'] = root
+        source = root / 'nodes.yaml'
+        names = ['ATLS Taiwan', 'old ATLS', 'atls lower']
+        write_yaml(source, {'proxies': [{'name': name, 'type': 'ss'} for name in names]})
+        (root / 'STT.prefix').write_text('ATLS\n')
+        assert [p['name'] for p in usable(source, 'STT')] == names[:1]
+        assert [p['name'] for p in usable(source, 'BWB')] == names
+        write_yaml(source, {'proxies': [{'name': 'old ATLS', 'type': 'ss'}]})
+        try:
+            usable(source, 'STT')
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError('empty filtered subscription was accepted')
     # Escaped subscription names must reach validation without YAML folding them.
     with tempfile.TemporaryDirectory() as raw:
         root = Path(raw)

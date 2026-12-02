@@ -2,21 +2,25 @@
 """Optional black-box hot-refresh check for a real Mihomo binary.
 
 Set MIHOMO_TEST_BINARY to an isolated test binary. The fixture contains only
-local controller traffic and reject proxies, so it cannot send external traffic.
+local controller traffic and loopback proxy fixtures, so it cannot send external traffic.
 """
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import quote
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 import yaml
+from _tempdirs import temp_root
 
 LOCAL_OPENER = build_opener(ProxyHandler({}))
 
@@ -72,6 +76,107 @@ def check_transition(address, provider, expected):
             return group
         time.sleep(0.1)
     raise AssertionError(f'provider did not hot-refresh to expected membership {expected!r}')
+
+
+def check_preference(binary_path):
+    class LocalProxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            self.send_response(200)
+            self.end_headers()
+            self.close_connection = False
+
+        def do_HEAD(self):
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    proxy = ThreadingHTTPServer(('127.0.0.1', 0), LocalProxy)
+    proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+    proxy_thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix='pref-', dir=temp_root()) as raw:
+            directory = Path(raw)
+            names = ['Fixture Good', 'Fixture Unreachable']
+            nodes = [{'name': name, 'type': 'http', 'server': '127.0.0.1', 'port': port}
+                     for name, port in zip(names, (proxy.server_port, free_port()))]
+            allowed = {node['name']: '127.0.0.1:' + str(node['port']) for node in nodes}
+
+            class Budget(socketserver.StreamRequestHandler):
+                def handle(self):
+                    query = json.loads(self.rfile.readline(4097))
+                    permit = (query.get('protocol') == 'mihomo-budget-v1'
+                              and allowed.get(query.get('name')) == query.get('addr')
+                              and not query.get('dialer'))
+                    self.wfile.write(json.dumps({'protocol': 'mihomo-budget-v1',
+                                                 'allowed': permit}).encode() + b'\n')
+
+            budget_path = directory / 'budget.sock'
+            with socketserver.ThreadingUnixStreamServer(str(budget_path), Budget) as budget:
+                budget_thread = threading.Thread(target=budget.serve_forever, daemon=True)
+                budget_thread.start()
+                provider = 'media-preference-fixture'
+                provider_path = directory / 'providers' / (provider + '.yaml')
+                config_path = directory / 'config.yaml'
+                address = '127.0.0.1:' + str(free_port())
+                config_path.write_text(yaml.safe_dump({
+                    'mode': 'rule', 'log-level': 'silent', 'ipv6': False,
+                    'external-controller': address,
+                    'proxy-providers': {provider: {
+                        'type': 'file', 'path': './providers/' + provider + '.yaml',
+                        'payload': nodes,
+                        'health-check': {'enable': True, 'lazy': False, 'interval': 1,
+                                         'timeout': 500, 'expected-status': 204,
+                                         'url': 'http://127.0.0.1:' + str(proxy.server_port) + '/health'},
+                    }},
+                    'proxy-groups': [{'name': 'Media Admission Fixture', 'type': 'fallback',
+                                      'use': [provider], 'empty-fallback': 'REJECT',
+                                      'expected-status': 204}],
+                    'rules': ['MATCH,REJECT'],
+                }))
+                assert not provider_path.exists(), 'fixture must start without cached provider'
+                process = subprocess.Popen(
+                    [str(binary_path), '-d', str(directory), '-f', str(config_path)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env={**os.environ, 'MIHOMO_MEASUREMENT_SOCKET': str(budget_path)})
+                try:
+                    wait_controller(process, address)
+                    version = request(address, '/version')
+                    assert version.get('measurement_budget') == 'mihomo-budget-v1'
+                    assert version.get('measurement_socket') == str(budget_path)
+                    initial = request(address, '/providers/proxies/' + provider)
+                    assert [node['name'] for node in initial['proxies']] == names, initial
+                    provider_path.parent.mkdir(mode=0o700, exist_ok=True)
+                    replacement = provider_path.with_suffix('.tmp')
+                    replacement.write_text(yaml.safe_dump({'proxies': list(reversed(nodes))}))
+                    replacement.replace(provider_path)
+                    group = check_transition(address, provider, list(reversed(names)))
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        group = request(address, '/proxies/Media%20Admission%20Fixture')
+                        actual = request(address, '/providers/proxies/' + provider)
+                        dead = next(n for n in actual['proxies'] if n['name'] == names[1])
+                        if group.get('now') == names[0] and dead.get('alive') is False:
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise AssertionError('unreachable first member did not fall back: ' + repr(group))
+                    assert not group.get('fixed'), group
+                    assert process.poll() is None
+                    print(f'PASS: isolated Mihomo PID {process.pid}: no-cache full payload, '
+                          'file-only reorder PUT, unreachable first → live backup, fixed empty')
+                finally:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                    budget.shutdown()
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
 
 
 def main():
@@ -141,7 +246,8 @@ def main():
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
-    print('PASS: real Mihomo file provider hot-refreshed node → REJECT → node without restart')
+    print(f'PASS: isolated Mihomo PID {pid}: file provider node → REJECT → node without restart')
+    check_preference(binary_path)
     return 0
 
 

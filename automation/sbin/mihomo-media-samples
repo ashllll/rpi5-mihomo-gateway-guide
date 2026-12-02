@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Resolve fixed public videos through the same exit used to measure them."""
+import hashlib
+import json
+import re
+import runpy
+import time
+import zlib
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.request import Request
+
+SAMPLER = runpy.run_path(str(Path(__file__).resolve().with_name('mihomo-download-quality')))
+PAGE_LIMIT = 2 * 1024 * 1024
+MAX_MEDIA_REDIRECTS = 2
+MAX_REQUESTS = {'x': 3, 'instagram': 4, 'youtube': 5}
+X_URL = 'https://video.twimg.com/ext_tw_video/1451837831412867074/pu/vid/640x360/y77gmfanxQEqBii-.mp4?tag=12'
+IG_ID = 'DWuGIV2iTcr'
+YT_ID = 'M7lc1UVf-VE'
+YT_ITAG = 398
+YT_CLIENT = dict(clientName='VISIONOS', clientVersion='1.02', deviceMake='Apple',
+                 deviceModel='RealityDevice17,1', osName='visionOS', osVersion='26.5.23O471',
+                 userAgent='Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+                 hl='en', gl='US')
+JSON_STRING = r'"(?:\\.|[^"\\])*"'
+
+
+def validate_media_url(url, suffix):
+    parsed = urlsplit(url)
+    host = parsed.hostname or ''
+    if (parsed.scheme != 'https' or parsed.username or parsed.password or parsed.port not in (None, 443)
+            or not (host == suffix or host.endswith('.' + suffix)) or parsed.fragment):
+        raise ValueError('InvalidMediaURL')
+    return url
+
+
+def instagram_url(page):
+    # Embed data can be JSON inside a JSON string; decode only that one wrapper.
+    documents = [page]
+    documents.extend(json.loads(m.group()) for m in re.finditer(JSON_STRING, page)
+                     if 'video_url' in m.group() and r'\"' in m.group())
+    for document in documents:
+        match = re.search(r'"video_url"\s*:\s*(' + JSON_STRING + ')', document)
+        if match:
+            return validate_media_url(json.loads(match.group(1)), 'cdninstagram.com')
+    raise ValueError('MediaURLUnavailable')
+
+
+def youtube_url(player):
+    if player.get('playabilityStatus', {}).get('status') != 'OK':
+        raise ValueError('VideoNotPlayable')
+    if player.get('videoDetails', {}).get('videoId') != YT_ID:
+        raise ValueError('UnexpectedVideo')
+    # shortcut: one public MP4 representation, update only after validating the replacement on every exit.
+    for item in player.get('streamingData', {}).get('adaptiveFormats', []):
+        if item.get('itag') != YT_ITAG or not item.get('mimeType', '').startswith('video/mp4;'):
+            continue
+        if 'signatureCipher' in item or 'cipher' in item or not item.get('url'):
+            continue
+        url = validate_media_url(item['url'], 'googlevideo.com')
+        if 'n' in parse_qs(urlsplit(url).query):
+            continue
+        return url
+    raise ValueError('DirectVideoURLUnavailable')
+
+
+def youtube_request(page):
+    match = re.search(r'ytInitialPlayerResponse\s*=\s*', page)
+    if not match:
+        raise ValueError('PlayerResponseUnavailable')
+    initial, _ = json.JSONDecoder().raw_decode(page[match.end():])
+    if initial.get('playabilityStatus', {}).get('status') != 'OK':
+        raise ValueError('VideoNotPlayable')
+    match = re.search(r'"(?:VISITOR_DATA|visitorData)"\s*:\s*(' + JSON_STRING + ')', page)
+    if not match:
+        raise ValueError('VisitorDataUnavailable')
+    visitor = json.loads(match.group(1))
+    if not isinstance(visitor, str) or not 1 <= len(visitor) <= 4096:
+        raise ValueError('VisitorDataUnavailable')
+    client = dict(YT_CLIENT, visitorData=visitor)
+    return Request('https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+                   data=json.dumps({'context': {'client': client}, 'videoId': YT_ID}).encode(),
+                   headers={'Content-Type': 'application/json', 'Accept-Encoding': 'gzip',
+                            'User-Agent': client['userAgent'], 'Origin': 'https://www.youtube.com',
+                            'X-YouTube-Client-Name': '101', 'X-YouTube-Client-Version': client['clientVersion'],
+                            'X-Goog-Visitor-Id': visitor})
+
+
+def read_metadata(response, limit, deadline):
+    encoding = response.headers.get('Content-Encoding', 'identity').lower()
+    if encoding not in ('identity', 'gzip'):
+        raise ValueError('UnexpectedPageResponse')
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == 'gzip' else None
+    body = bytearray()
+    wire_bytes = 0
+    sock = SAMPLER['_socket_from_response'](response)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        if sock is not None:
+            sock.settimeout(remaining)
+        chunk = response.read1(min(65536, limit + 1 - wire_bytes))
+        if not chunk:
+            break
+        wire_bytes += len(chunk)
+        body.extend(decoder.decompress(chunk, limit + 1 - len(body)) if decoder else chunk)
+        if wire_bytes > limit or len(body) > limit:
+            raise ValueError('PageTooLarge')
+    if decoder and (not decoder.eof or decoder.unused_data):
+        raise ValueError('InvalidPageData')
+    return bytes(body), wire_bytes
+
+
+def resolve_sample(platform, proxy_url, timeout):
+    """Return a signed URL or an unavailable reason; never classify resolution as speed."""
+    ids = {'x': 'x:1451837831412867074:640x360',
+           'instagram': 'instagram:' + IG_ID, 'youtube': 'youtube:' + YT_ID + ':' + str(YT_ITAG)}
+    if platform not in ids:
+        raise ValueError('UnknownPlatform')
+    result = dict(url=None, sample_id=ids[platform], expected_content_type='video/mp4',
+                  content_kind='platform-video', resolution_bytes=0, error=None)
+    if platform == 'x':
+        result['url'] = X_URL
+        return result
+    page_url = ('https://www.instagram.com/reel/' + IG_ID + '/embed/' if platform == 'instagram'
+                else 'https://www.youtube.com/watch?v=' + YT_ID)
+    deadline = time.monotonic() + max(0, min(float(timeout), 15))
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        # No redirects: login, consent and challenge pages are not video evidence.
+        with SAMPLER['_sample_opener'](proxy_url).open(Request(page_url, headers={
+                'Accept-Encoding': 'gzip', 'User-Agent': YT_CLIENT['userAgent'] if platform == 'youtube' else 'Mozilla/5.0'}), timeout=remaining) as response:
+            if response.status != 200 or response.headers.get_content_type() != 'text/html':
+                raise ValueError('UnexpectedPageResponse')
+            body, received = read_metadata(response, PAGE_LIMIT, deadline)
+            result['resolution_bytes'] = received
+            if len(body) > PAGE_LIMIT:
+                raise ValueError('PageTooLarge')
+        if platform == 'instagram':
+            result['url'] = instagram_url(body.decode('utf-8'))
+        else:
+            request = youtube_request(body.decode('utf-8'))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError()
+            with SAMPLER['_sample_opener'](proxy_url).open(request, timeout=remaining) as response:
+                if response.status != 200 or response.headers.get_content_type() != 'application/json':
+                    raise ValueError('UnexpectedPageResponse')
+                data, received = read_metadata(response, PAGE_LIMIT - max(len(body), result['resolution_bytes']), deadline)
+                result['resolution_bytes'] += received
+                if result['resolution_bytes'] > PAGE_LIMIT:
+                    raise ValueError('PageTooLarge')
+            result['url'] = youtube_url(json.loads(data))
+    except HTTPError as error:
+        result['error'] = 'PageHTTP' + str(error.code)
+        error.close()
+    except ValueError as error:
+        result['error'] = str(error) if str(error) in {
+            'UnexpectedPageResponse', 'PageTooLarge', 'InvalidMediaURL', 'MediaURLUnavailable',
+            'PlayerResponseUnavailable', 'VisitorDataUnavailable', 'VideoNotPlayable', 'UnexpectedVideo',
+            'DirectVideoURLUnavailable'} else 'InvalidPageData'
+    except (OSError, UnicodeError, zlib.error) as error:
+        result['error'] = type(error).__name__
+    return result
+
+
+def open_media(proxy_url, request, suffix, deadline):
+    opener = SAMPLER['_sample_opener'](proxy_url)
+    for hop in range(MAX_MEDIA_REDIRECTS + 1):
+        validate_media_url(request.full_url, suffix)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        try:
+            return opener.open(request, timeout=remaining)
+        except HTTPError as error:
+            location = error.headers.get('Location')
+            if error.code not in (301, 302, 303, 307, 308) or not location or hop == MAX_MEDIA_REDIRECTS:
+                raise
+            next_url = urljoin(request.full_url, location)
+            error.close()
+            validate_media_url(next_url, suffix)
+            request = Request(next_url, headers=dict(request.header_items()))
+
+
+def fetch_resolved_sample(proxy_url, descriptor, sample_bytes, deadline):
+    """Read a bounded media body with at most two validated HTTPS CDN redirects."""
+    started = time.monotonic()
+    result = dict(success=False, status=None, bytes=0, elapsed=0, bps=0.0, error=None)
+    try:
+        platform = descriptor['sample_id'].split(':', 1)[0]
+        suffix = {'x': 'video.twimg.com', 'instagram': 'cdninstagram.com', 'youtube': 'googlevideo.com'}[platform]
+        url = validate_media_url(descriptor['url'], suffix)
+        if type(sample_bytes) is not int or not 1 <= sample_bytes <= 2 * 1024 * 1024:
+            raise ValueError('InvalidSampleLimit')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        request = Request(url, headers={'Range': 'bytes=0-' + str(sample_bytes - 1),
+                          'Accept-Encoding': 'identity', 'User-Agent': 'Mozilla/5.0'})
+        with open_media(proxy_url, request, suffix, deadline) as response:
+            result['status'] = response.status
+            if response.status not in (200, 206) or response.headers.get_content_type() != descriptor['expected_content_type']:
+                raise ValueError('UnexpectedMediaResponse')
+            if response.status == 206 and not re.fullmatch(r'bytes 0-\d+/(?:\d+|\*)', response.headers.get('Content-Range', '')):
+                raise ValueError('UnexpectedContentRange')
+            prefix = bytearray()
+            sock = SAMPLER['_socket_from_response'](response)
+            while result['bytes'] < sample_bytes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                if sock is not None:
+                    sock.settimeout(remaining)
+                chunk = response.read1(min(65536, sample_bytes - result['bytes']))
+                if not chunk:
+                    break
+                result['bytes'] += len(chunk)
+                prefix.extend(chunk[:max(0, 32768 - len(prefix))])
+                if len(prefix) >= 32768:
+                    result['content_prefix_sha256'] = hashlib.sha256(prefix).hexdigest()
+            if result['bytes'] != sample_bytes:
+                raise ValueError('IncompleteMedia')
+            result['content_prefix_sha256'] = hashlib.sha256(prefix).hexdigest()
+            result['success'] = True
+    except HTTPError as error:
+        result['status'] = error.code
+        result['error'] = 'MediaHTTP' + str(error.code)
+        error.close()
+    except (ValueError, TypeError, KeyError) as error:
+        result['error'] = str(error) if str(error) in {
+            'InvalidMediaURL', 'InvalidSampleLimit', 'UnexpectedMediaResponse', 'UnexpectedContentRange', 'IncompleteMedia'} else 'InvalidDescriptor'
+    except OSError as error:
+        result['error'] = type(error).__name__
+    result['elapsed'] = max(0.001, time.monotonic() - started)
+    if result['success'] or result['bytes'] >= 32768:
+        result['bps'] = result['bytes'] / result['elapsed']
+    return result

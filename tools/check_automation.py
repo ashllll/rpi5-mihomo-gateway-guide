@@ -115,6 +115,8 @@ SBIN_SCRIPTS = (
     "mihomo-measurement-budget",
     "mihomo-measurement-policy",
     "mihomo-media-policy",
+    "mihomo-media-preference",
+    "mihomo-media-samples",
     "mihomo-policy-overlay",
     "mihomo-reconcile-policy",
     "mihomo-social-quality",

@@ -1,6 +1,6 @@
 # 全设备分流、流量统计与 GitHub API 出口
 
-当前运行策略对所有经过透明网关的设备生效：AI 聊天/API 仅使用 GLaDOS；模型、软件和开发依赖下载使用 STT 与 ByWave，GLaDOS 不进入下载池。没有针对某台电脑的源地址例外。YouTube、社交媒体使用正常健康检查与 fallback，不再因吞吐量准入池为空而整组 REJECT。
+当前运行策略对所有经过透明网关的设备生效：AI 聊天/API 仅使用 GLaDOS；模型、软件和开发依赖下载使用 STT 与 ByWave，GLaDOS 不进入下载池。没有针对某台电脑的源地址例外。YouTube、Instagram 与 X 使用原生 fallback。启用媒体吞吐优选时，每个平台独立比较出口速度，完整授权候选池持续承担断线回退。
 
 公开策略段见 [`global-routing.example.yaml`](../automation/policy/global-routing.example.yaml)，包含实际使用的域名、机场约束和全设备源范围。将其字段合并到私有 `capabilities.yaml` 时，保留其他字段以及 measurement 账户预算、overlay 节点池；`stability.groups` 按组名合并，不能覆盖整个 stability。示例的 GLaDOS AI Pool 匹配规则需要与自己的订阅对应。生成器校验 AI 池只能包含指定机场的实际节点，池为空时拒绝发布。
 

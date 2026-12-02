@@ -112,7 +112,7 @@ MosDNS 不依赖 Mihomo 启动成功，其启动/停止 hook 使用有界 `auto`
 
 ```sh
 sudo automation/install.sh --dry-run        # 只打印计划，不碰文件系统
-sudo automation/install.sh                  # 安装 32 个 sbin 与整棵 unit 树，enable 17 个单元（不 start）
+sudo automation/install.sh                  # 安装 34 个 sbin 与整棵 unit 树，enable 17 个单元（不 start）
 GATEWAY_ROOT=/tmp/gw automation/install.sh  # 沙箱演练（不需要 root，也不装到真实系统）
 ```
 
@@ -303,7 +303,7 @@ python3 tools/check_update_rules.py # 规则更新事务与回滚
 python3 tools/check_publication_privacy.py  # 隐私扫描覆盖与检查器格式回归
 ```
 
-`check_automation.py` 会把 `install.sh` 装进临时目录，断言安装结果与文档一致、32 个脚本全部安装、`enable` 集合恰好是发布层 17 个单元、三个休眠 timer 保持 `disable`、dnsmasq 三个文件按 `dnsmasq.d` / pilot 独立路径落位、升级时保留既有 `capabilities.yaml`、安装并保留独立的 `route-defaults.yaml`、`--dry-run` 不产生任何文件，并验证两个清单路径都能经环境传入订阅候选 overlay。
+`check_automation.py` 会把 `install.sh` 装进临时目录，断言安装结果与文档一致、34 个脚本全部安装、`enable` 集合恰好是发布层 17 个单元、三个休眠 timer 保持 `disable`、dnsmasq 三个文件按 `dnsmasq.d` / pilot 独立路径落位、升级时保留既有 `capabilities.yaml`、安装并保留独立的 `route-defaults.yaml`、`--dry-run` 不产生任何文件，并验证两个清单路径都能经环境传入订阅候选 overlay。
 上述合成检查不替代真实 Linux 数据面、目标机 systemd 行为与客户端验收。
 安装到目标系统前，先在目标系统上做语法检查（`nft -c -f`、`dnsmasq --test`、`mihomo -t`），见
 [分阶段部署](../docs/deployment.zh-CN.md)。

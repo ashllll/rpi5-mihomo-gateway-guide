@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Rank bounded media samples and reorder only owned fallback providers."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import time
+from urllib.parse import quote
+
+import yaml
+
+
+def digest(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def settings(manifest: dict) -> dict | None:
+    raw = manifest.get("media_preference", {"enabled": False})
+    if not isinstance(raw, dict) or type(raw.get("enabled", False)) is not bool:
+        raise ValueError("invalid media_preference settings")
+    if raw.get("enabled") is not True:
+        return None
+    profiles = raw.get("profiles")
+    expected_platforms = {"Social": "x", "Streaming": "youtube", "Instagram": "instagram"}
+    if not isinstance(profiles, dict) or set(profiles) != set(expected_platforms):
+        raise ValueError("invalid media_preference profiles")
+    sample_bytes = raw.get("sample_bytes", 1048576)
+    timeout = raw.get("timeout_seconds", 20)
+    interval = raw.get("interval_seconds", 21600)
+    confirm_interval = raw.get("confirmation_interval_seconds", 60)
+    ratio = raw.get("improvement_ratio", 1.2)
+    wins = raw.get("consecutive_wins", 2)
+    daily_cap = raw.get("daily_byte_cap", 128 * 1048576)
+    min_bps = raw.get("min_bps", 262144)
+    max_age = raw.get("max_age_seconds", max(1800, interval * 2))
+    if (type(sample_bytes) is not int or not 32768 <= sample_bytes <= 2 * 1048576
+            or type(timeout) is not int or not 1 <= timeout <= 60
+            or type(interval) is not int or not 60 <= interval <= 86400
+            or type(confirm_interval) is not int or not 30 <= confirm_interval < interval
+            or type(wins) is not int or wins != 2
+            or type(daily_cap) is not int or daily_cap < sample_bytes * 2
+            or type(min_bps) is not int or min_bps < 1
+            or type(max_age) is not int or max_age < interval
+            or type(ratio) not in (float, int) or not math.isfinite(ratio) or ratio < 1.05):
+        raise ValueError("invalid media_preference limits")
+    selected = copy.deepcopy(raw)
+    selected.update(sample_bytes=sample_bytes, timeout_seconds=timeout,
+                    interval_seconds=interval, improvement_ratio=float(ratio),
+                    confirmation_interval_seconds=confirm_interval,
+                    consecutive_wins=wins,
+                    daily_byte_cap=daily_cap, min_bps=min_bps,
+                    max_age_seconds=max_age, profiles=profiles)
+    for group, profile in profiles.items():
+        if not isinstance(profile, dict) or profile.get("platform") != expected_platforms[group]:
+            raise ValueError(f"invalid media_preference profile: {group}")
+    return selected
+
+
+def profile_state(state: dict, group: str, contract: object, nodes: list[dict], now: float) -> dict:
+    key = digest({"version": 1, "group": group, "contract": contract})
+    fingerprints = {node["name"]: digest(node) for node in nodes}
+    empty = {"contract": key, "fingerprints": fingerprints, "cursor": 0,
+             "preferred": None, "challenger": None, "wins": 0,
+             "next_due": 0, "last_sample": None}
+    current = copy.deepcopy(state.get("profiles", {}).get(group, {}))
+    if not isinstance(current, dict) or current.get("contract") != key:
+        return empty
+    previous = current.get("fingerprints")
+    if not isinstance(previous, dict) or any(
+            not isinstance(name, str) or not isinstance(value, str) or len(value) != 64
+            for name, value in previous.items()):
+        return empty
+    if (type(current.get("cursor", 0)) is not int or current.get("cursor", 0) < 0
+            or type(current.get("wins", 0)) is not int or current.get("wins", 0) < 0
+            or current.get("wins", 0) > 1
+            or not isinstance(current.get("next_due", 0), (int, float))
+            or not math.isfinite(current.get("next_due", 0))
+            or current.get("next_due", 0) > now + 86400
+            or any(not isinstance(current.get(field, 0), (int, float))
+                   or not math.isfinite(current.get(field, 0))
+                   or current.get(field, 0) > now
+                   for field in ("last_comparison_at", "last_switch_at"))):
+        return empty
+    names = set(fingerprints)
+    if current.get("preferred") and (
+            current["preferred"] not in names
+            or previous.get(current["preferred"]) != fingerprints.get(current["preferred"])):
+        current.update(preferred=None, last_switch_at=0)
+    if any(current.get(field) and (
+            current[field] not in names
+            or previous.get(current[field]) != fingerprints.get(current[field]))
+           for field in ("challenger", "incumbent")):
+        current.update(challenger=None, incumbent=None, wins=0, last_comparison_at=0)
+    if current.get("last_sample") is not None:
+        sample = current["last_sample"]
+        if not isinstance(sample, dict):
+            return empty
+        if not all(isinstance(sample.get(name), (int, float))
+                   and math.isfinite(sample[name]) and sample[name] >= 0
+                   for name in ("incumbent_bps", "challenger_bps")):
+            return empty
+        if not all(isinstance(sample.get(name), str) and sample[name] in names
+                   for name in ("incumbent", "challenger")):
+            current.update(last_sample=None, challenger=None, incumbent=None, wins=0,
+                           last_comparison_at=0)
+    current["fingerprints"] = fingerprints
+    return current
+
+
+def valid_sample(result: dict, sample_id: str, sample_bytes: int) -> tuple[bool, float]:
+    if not isinstance(result, dict) or result.get("sample_id") != sample_id:
+        return False, 0.0
+    status, count = result.get("status"), result.get("bytes")
+    error = str(result.get("error", "")).casefold().replace("_", "")
+    # A real request timeout is a slow sample. HTTP refusal, stale samples and
+    # resolver/parser errors are inconclusive and never penalize a node.
+    if status in (403, 429) or any(word in error for word in
+                                    ("expired", "unavailable", "http403", "http429", "sampleparse")):
+        return False, 0.0
+    elapsed = result.get("elapsed")
+    if ("timeout" in error or "timedout" in error):
+        if (status in (200, 206) and type(count) is int and count >= min(32768, sample_bytes)
+                and isinstance(elapsed, (int, float)) and math.isfinite(elapsed) and elapsed > 0):
+            return True, count / elapsed
+        return False, 0.0
+    if (result.get("success") is not True or result.get("error")
+            or type(status) is not int or status not in (200, 206)
+            or type(count) is not int or count < sample_bytes
+            or not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or elapsed <= 0):
+        return False, 0.0
+    rate = count / elapsed
+    return math.isfinite(rate), rate if math.isfinite(rate) else 0.0
+
+
+def compare(state: dict, incumbent: str, challenger: str, incumbent_result: dict,
+            challenger_result: dict, sample_id: str, policy: dict, now: float) -> dict:
+    state = copy.deepcopy(state)
+    a_ok, a_rate = valid_sample(incumbent_result, sample_id, policy["sample_bytes"])
+    b_ok, b_rate = valid_sample(challenger_result, sample_id, policy["sample_bytes"])
+    if (not a_ok or not b_ok
+            or incumbent_result.get("content_prefix_sha256") != challenger_result.get("content_prefix_sha256")
+            or not incumbent_result.get("content_prefix_sha256")):
+        return state
+    if b_rate >= a_rate * policy["improvement_ratio"] and b_rate > 0:
+        state["wins"] = (state.get("wins", 0) + 1
+                         if state.get("challenger") == challenger
+                         and state.get("incumbent") == incumbent else 1)
+        state["challenger"] = challenger
+        state["incumbent"] = incumbent
+        state["last_comparison_at"] = now
+        if state["wins"] >= policy["consecutive_wins"]:
+            if b_rate < policy["min_bps"]:
+                state["challenger"] = None
+                state["wins"] = 0
+                return state
+            state["preferred"] = challenger
+            state["challenger"] = None
+            state["wins"] = 0
+    else:
+        state["challenger"] = None
+        state["wins"] = 0
+    state["last_sample"] = {"incumbent": incumbent, "challenger": challenger,
+                             "incumbent_bps": a_rate, "challenger_bps": b_rate}
+    return state
+
+
+def ordered_nodes(nodes: list[dict], preferred: str | None) -> list[dict]:
+    return sorted(nodes, key=lambda item: item.get("name") != preferred) if preferred else nodes
+
+
+def provider_payload(nodes: list[dict]) -> bytes:
+    return yaml.safe_dump({"proxies": nodes}, allow_unicode=True, sort_keys=False,
+                          default_flow_style=False, width=4096).encode("utf-8")
+
+
+def runtime_path(name: str) -> str:
+    return "/proxies/" + quote(name, safe="")
+
+
+def validate_runtime(live: dict, names: list[str]) -> None:
+    if (live.get("type") != "Fallback" or live.get("all") != names
+            or live.get("emptyFallback") != "REJECT" or live.get("fixed")
+            or live.get("now") not in names):
+        raise ValueError("media preference fallback invariant failed")
+
+
+def validate_membership(live: dict, names: list[str]) -> None:
+    if (live.get("type") != "Fallback" or set(live.get("all", [])) != set(names)
+            or len(live.get("all", [])) != len(names)
+            or live.get("emptyFallback") != "REJECT" or live.get("fixed")
+            or live.get("now") not in names):
+        raise ValueError("media preference fallback invariant failed")
+
+
+def run_cycle(args, config: dict, manifest: dict, candidates_by_group: dict,
+              owned_by_group: dict, *, atomic_write, request, probe, resolve_sample, fetch_sample,
+              max_requests, reserve_native, unchanged, now=None) -> dict:
+    """Sample two nodes per due group and reorder only its dedicated provider."""
+    policy = settings(manifest)
+    if policy is None:
+        return {"status": "disabled"}
+    measurement = manifest.get("measurement", {})
+    if (not isinstance(measurement, dict) or measurement.get("enabled") is not True
+            or measurement.get("native_budget") is not True):
+        return {"status": "not-ready", "reason": "native-budget-disabled"}
+    now = time.time() if now is None else now
+    state_path = args.preference_state
+    try:
+        state = json.loads(state_path.read_text())
+        if state.get("version") != 1 or not isinstance(state.get("profiles"), dict):
+            raise ValueError
+    except (OSError, ValueError, AttributeError):
+        state = {"version": 1, "day": time.strftime("%Y-%m-%d", time.gmtime(now)),
+                 "bytes_used": (policy["daily_byte_cap"] if state_path.exists() else 0), "profiles": {}}
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    if not isinstance(state.get("day"), str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", state["day"]):
+        state.update(day=day, bytes_used=policy["daily_byte_cap"])
+    elif state["day"] != day:
+        state.update(day=day, bytes_used=0)
+    elif (type(state.get("bytes_used")) is not int or state.get("bytes_used", 0) < 0
+          or state.get("bytes_used", 0) > policy["daily_byte_cap"]):
+        state["bytes_used"] = policy["daily_byte_cap"]
+    budget_state = copy.deepcopy(state)
+    requested_group = None
+    if args.prepare and (not args.only_group or not args.only_node):
+        raise ValueError("--prepare requires --only-group and a node pair")
+    if args.only_group and not args.prepare:
+        raise ValueError("--only-group requires --prepare")
+    if args.prepare:
+        if len(args.only_node) != 2:
+            raise ValueError("preparation requires an explicit node pair")
+        matching = [group for group, nodes in candidates_by_group.items()
+                    if all(name in [node["name"] for node in nodes] for name in args.only_node)]
+        requested_group = args.only_group
+        if requested_group not in matching:
+            raise ValueError("preparation requires one unambiguous media group")
+    rank_path = args.prepare_state if args.prepare else args.preference_state
+    if args.prepare:
+        try:
+            staged = json.loads(rank_path.read_text())
+            if staged.get("version") != 1 or not isinstance(staged.get("profiles"), dict):
+                raise ValueError
+        except (OSError, ValueError, AttributeError):
+            staged = {"version": 1, "day": day, "bytes_used": state["bytes_used"], "profiles": {}}
+        state["profiles"] = staged["profiles"]
+    next_profiles = copy.deepcopy(state["profiles"])
+    results = []
+    publications = []
+    for group, profile in policy["profiles"].items():
+        if requested_group is not None and group != requested_group:
+            continue
+        if group not in candidates_by_group or group not in owned_by_group:
+            return {"status": "not-ready", "reason": "provider-contract-missing"}
+        spec = owned_by_group[group]
+        nodes = candidates_by_group[group]
+        names = [node["name"] for node in nodes]
+        if len(names) < 2 or len(set(names)) != len(names):
+            contract = {"profile": profile,
+                        "policy": {key: value for key, value in policy.items() if key != "profiles"}}
+            next_profiles[group] = profile_state(state, group, contract, nodes, now)
+            continue
+        entry = profile_state(state, group, {"profile": profile,
+                                "policy": {key: value for key, value in policy.items() if key != "profiles"},
+                                "health": spec["health-check"]}, nodes, now)
+        if now - entry.get("last_comparison_at", 0) > policy["max_age_seconds"]:
+            entry["challenger"], entry["wins"] = None, 0
+        due = args.force or args.prepare and bool(args.only_node) or now >= entry.get("next_due", 0)
+        provider_name = next((name for name, value in config.get("proxy-providers", {}).items()
+                              if value is spec), None)
+        if provider_name is None:
+            raise ValueError("media preference provider is not owned by config")
+        expected_path = f"./providers/{provider_name}.yaml"
+        if spec.get("path") != expected_path:
+            raise ValueError("media preference provider path mismatch")
+        path = Path(args.config).parent / expected_path[2:]
+        if path.is_symlink() or path.parent.resolve() != Path(args.config).parent.resolve() / "providers":
+            raise ValueError("unsafe media preference provider path")
+        if path.is_file():
+            current_nodes = yaml.safe_load(path.read_text()).get("proxies", [])
+            if (not isinstance(current_nodes, list) or any(not isinstance(item, dict) for item in current_nodes)
+                    or len(current_nodes) != len(names)
+                    or set(item.get("name") for item in current_nodes) != set(names)):
+                raise ValueError("media preference provider membership changed")
+            by_name = {item["name"]: item for item in nodes}
+            if any(item != by_name[item["name"]] for item in current_nodes):
+                raise ValueError("media preference provider content changed")
+        else:
+            current_nodes = nodes
+        preferred_order = current_nodes
+        cooling = (not args.prepare and now < entry.get("last_switch_at", 0) + 900)
+        if due and not args.expire_only and not args.check_ready and not cooling:
+            if args.prepare and args.only_node:
+                if len(args.only_node) == 2:
+                    incumbent, challenger = args.only_node
+                else:
+                    challenger = args.only_node[0]
+                    incumbent = entry.get("preferred") if entry.get("preferred") in names else names[0]
+                    if challenger == incumbent:
+                        incumbent = next(name for name in names if name != challenger)
+            else:
+                live = request(config, runtime_path(group))
+                validate_membership(live, names)
+                incumbent = live.get("now")
+                if incumbent not in names:
+                    incumbent = names[0]
+                if (entry.get("challenger") in names and entry.get("wins", 0) > 0
+                        and entry.get("incumbent") == incumbent):
+                    challenger = entry["challenger"]
+                else:
+                    cursor = entry.get("cursor", 0) % len(names)
+                    challenger = next(names[(cursor + offset) % len(names)]
+                                      for offset in range(len(names))
+                                      if names[(cursor + offset) % len(names)] != incumbent)
+                    entry["cursor"] = (names.index(challenger) + 1) % len(names)
+            limit = policy["sample_bytes"] + (2 * 1048576 if profile["platform"] != "x" else 0)
+            samples = []
+            if budget_state["bytes_used"] + limit * 2 <= policy["daily_byte_cap"]:
+                selected_nodes = (incumbent, challenger)
+                for name in selected_nodes:
+                    if not unchanged():
+                        return {"status": "inputs-changed"}
+                    node = next(item for item in nodes if item["name"] == name)
+                    if budget_state["bytes_used"] + limit > policy["daily_byte_cap"]:
+                        break
+                    cost = max_requests[profile["platform"]]
+                    allowed = reserve_native(
+                        args.budget, measurement, [node], cost,
+                        hold_seconds=policy["timeout_seconds"] + 2,
+                        deadline=time.time() + min(policy["timeout_seconds"], 30),
+                        policy_check=unchanged)
+                    if not allowed:
+                        samples.append({"name": name, "success": False, "error": "AdmissionDenied"})
+                        continue
+                    budget_state["bytes_used"] += limit
+                    atomic_write(state_path, (json.dumps(budget_state, allow_nan=False) + "\n").encode())
+                    descriptor = {}
+                    def fetch(proxy_url, _sample_url, sample_bytes, deadline, platform=profile["platform"]):
+                        nonlocal descriptor
+                        remaining = max(0.1, deadline - time.monotonic())
+                        descriptor = resolve_sample(platform, proxy_url, remaining)
+                        if (not isinstance(descriptor, dict) or not isinstance(descriptor.get("url"), str)
+                                or descriptor.get("sample_id") is None):
+                            return {"success": False, "bytes": 0, "status": None,
+                                    "error": (descriptor or {}).get("error", "SampleUnavailable"),
+                                    "sample_id": None}
+                        fetched = fetch_sample(proxy_url, descriptor, sample_bytes, deadline)
+                        fetched["sample_elapsed"] = fetched.get("elapsed")
+                        fetched["sample_id"] = descriptor["sample_id"]
+                        return fetched
+                    result = probe["probe_candidate"](
+                        args.mihomo, name, names, {item["name"]: item for item in nodes},
+                        "https://invalid.example/", policy["sample_bytes"],
+                        policy["timeout_seconds"],
+                        config.get("dns", {}).get("default-nameserver") or ["223.5.5.5"],
+                        sample_function=fetch)
+                    result["sample_id"] = descriptor.get("sample_id")
+                    if result.get("sample_id") is None:
+                        result.pop("sample_elapsed", None)
+                    result["elapsed"] = result.get("sample_elapsed", result.get("elapsed"))
+                    if result.get("success") is True and result.get("elapsed", 0) > 0:
+                        result["bps"] = result.get("bytes", 0) / result["elapsed"]
+                    samples.append(result)
+                    results.append({"group": group, "name": name, "success": result.get("success") is True,
+                                    "status": result.get("status"), "bytes": result.get("bytes", 0),
+                                    "bps": result.get("bps", 0), "error": result.get("error")})
+            previous_preferred = entry.get("preferred")
+            valid_pair = (len(samples) == 2 and samples[0].get("sample_id") is not None
+                          and samples[0].get("sample_id") == samples[1].get("sample_id")
+                          and samples[0].get("content_prefix_sha256")
+                          == samples[1].get("content_prefix_sha256")
+                          and bool(samples[0].get("content_prefix_sha256"))
+                          and valid_sample(samples[0], samples[0]["sample_id"], policy["sample_bytes"])[0]
+                          and valid_sample(samples[1], samples[1]["sample_id"], policy["sample_bytes"])[0])
+            if valid_pair:
+                entry = compare(entry, incumbent, challenger, samples[0], samples[1],
+                                samples[0]["sample_id"], policy, now)
+            else:
+                entry.update(challenger=None, incumbent=None, wins=0,
+                             last_comparison_at=0)
+            if entry.get("preferred") != previous_preferred:
+                entry["last_switch_at"] = now
+            switched = entry.get("preferred") != previous_preferred
+            entry["next_due"] = (now + 900 if switched else
+                                 entry.get("last_switch_at", 0) + 900 if cooling else
+                                 now + policy["confirmation_interval_seconds"] if valid_pair and entry.get("wins", 0) else
+                                 now + policy["interval_seconds"])
+            if now - entry.get("last_comparison_at", 0) > policy["max_age_seconds"]:
+                entry["challenger"], entry["wins"] = None, 0
+            if entry.get("preferred") in names:
+                preferred_order = ordered_nodes(nodes, entry["preferred"])
+        elif entry.get("preferred") in names:
+            preferred_order = ordered_nodes(nodes, entry["preferred"])
+        entry["generation"] = spec["x-media-preference"]["generation"]
+        next_profiles[group] = entry
+        publications.append((provider_name, group, path, preferred_order, names))
+    if args.check_ready:
+        return {"status": "ready" if all(group in owned_by_group for group in policy["profiles"])
+                else "not-ready", "groups": {g: [n["name"] for n in candidates_by_group[g]]
+                                                for g in policy["profiles"] if g in candidates_by_group}}
+    if not unchanged():
+        return {"status": "inputs-changed"}
+    state.update(profiles=next_profiles)
+    if args.prepare:
+        staged = {"version": 1, "day": day, "bytes_used": budget_state["bytes_used"],
+                  "profiles": next_profiles}
+        atomic_write(rank_path, (json.dumps(staged, allow_nan=False) + "\n").encode())
+        for name, group, _path, nodes, _names in publications:
+            staged_path = args.prepare_dir / "providers" / f"{name}.yaml"
+            atomic_write(staged_path, provider_payload(nodes))
+        return {"status": "prepared", "samples": results,
+                "groups": {group: [node["name"] for node in nodes]
+                           for _name, group, _path, nodes, _names in publications},
+                "state": str(rank_path), "provider_dir": str(args.prepare_dir / "providers")}
+    if args.expire_only:
+        return {"status": "expired"}
+    state.update(day=day, bytes_used=budget_state["bytes_used"])
+    atomic_write(state_path, (json.dumps(state, allow_nan=False) + "\n").encode())
+    args.lock_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with (args.lock_dir / "mihomo-maintenance.lock").open("a+b") as lock:
+        try:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"status": "maintenance-busy"}
+        if not unchanged():
+            return {"status": "inputs-changed"}
+        groups = {}
+        for name, group, path, nodes, names in publications:
+            before = request(config, runtime_path(group))
+            validate_membership(before, names)
+            exists = path.is_file()
+            previous = path.read_bytes() if exists else provider_payload(nodes)
+            payload = provider_payload(nodes)
+            expected_order = [node["name"] for node in nodes]
+            actual = request(config, "/providers/proxies/" + quote(name, safe=""))
+            actual_order = [item.get("name") for item in actual.get("proxies", [])]
+            refresh = not exists or previous != payload or actual_order != expected_order \
+                or before.get("all") != expected_order
+            if refresh:
+                atomic_write(path, payload)
+                try:
+                    request(config, "/providers/proxies/" + quote(name, safe=""), "PUT")
+                    actual = request(config, "/providers/proxies/" + quote(name, safe=""))
+                    group_state = request(config, runtime_path(group))
+                    validate_runtime(group_state, [item["name"] for item in nodes])
+                    if [item.get("name") for item in actual.get("proxies", [])] != expected_order:
+                        raise ValueError("media preference provider readback mismatch")
+                except Exception:
+                    atomic_write(path, previous)
+                    request(config, "/providers/proxies/" + quote(name, safe=""), "PUT")
+                    raise
+            groups[group] = [node["name"] for node in nodes]
+    return {"status": "updated", "samples": results, "groups": groups}
+
+
+if __name__ == "__main__":
+    raise SystemExit("mihomo-media-preference is an internal helper")

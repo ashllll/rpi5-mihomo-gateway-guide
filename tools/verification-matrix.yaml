@@ -77,6 +77,8 @@ groups:
   media:
     - tools/check_media_guard.py
     - tools/check_media_policy.py
+    - tools/check_media_preference.py
+    - tools/check_media_samples.py
   measurement:
     - tools/check_measurement_policy.py
     - tools/check_native_admission_load.py
