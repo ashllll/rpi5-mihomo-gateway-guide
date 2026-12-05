@@ -14,7 +14,7 @@
 
 | 业务 | 策略组 | 当前出口与选择方式 |
 |---|---|---|
-| AI 聊天、API 及相关认证依赖 | `GLaDOS AI Chat` | 仅 GLaDOS；按健康状态顺序 fallback |
+| AI 聊天、API 及相关认证依赖 | `GLaDOS AI Chat` | ByWave 与 GLaDOS，按健康状态顺序 fallback |
 | 模型、数据集及 AI 大文件 | `Model Download` | STT / ByWave；不进入 GLaDOS 下载池 |
 | GitHub 页面、Git 传输与 Release 文件 | `GitHub Control` / `GitHub Download` | 按域名分别进入健康 fallback 或延迟选择组；STT / ByWave |
 | `api.github.com` | `GitHub API` | STT / ByWave；独立配额检查器维护 select 组 |

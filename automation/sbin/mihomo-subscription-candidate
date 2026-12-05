@@ -40,6 +40,34 @@ def usable_extra(path: Path, source_id: str) -> list[dict]:
     return real
 
 
+def retain_primary_protocols(proxies, current, variants):
+    """Update the slot for the published protocol and keep its configured siblings."""
+    available = {node["name"]: node for node in proxies}
+    previous = {node["name"]: node for node in current}
+    reserved = set()
+    for name, slots in variants.items():
+        if (not isinstance(slots, dict) or name not in slots.values()
+                or not all(isinstance(v, str) and v for v in slots.values())
+                or len(set(slots.values())) != len(slots) or reserved.intersection(slots.values())
+                or any(alias in variants for alias in slots.values() if alias != name)):
+            raise ValueError("invalid primary protocol slots")
+        reserved.update(slots.values())
+        incoming = available.pop(name, None)
+        for protocol, alias in slots.items():
+            if alias != name and alias in available and available[alias] != previous.get(alias):
+                raise ValueError("primary protocol alias conflicts with subscription")
+            available.pop(alias, None)
+            cached = previous.get(alias)
+            if cached and cached["type"] == protocol:
+                available[alias] = cached
+        if incoming:
+            alias = slots.get(incoming["type"])
+            if not alias:
+                raise ValueError("unconfigured protocol for retained primary node")
+            available[alias] = dict(incoming, name=alias)
+    return list(available.values())
+
+
 def merge_sources(current_path: Path, subscription_path: Path, manifest_path: Path) -> dict:
     with open(current_path, encoding="utf-8") as stream:
         current = yaml.safe_load(stream)
@@ -90,6 +118,13 @@ def merge_sources(current_path: Path, subscription_path: Path, manifest_path: Pa
         raise SystemExit("subscription contains duplicate proxy names")
     if len(set(group_names)) != len(group_names):
         raise SystemExit("subscription contains duplicate proxy-group names")
+
+    variants = PREFIX_DIR / "primary-variants.yaml"
+    if variants.is_file():
+        mapping = yaml.safe_load(variants.read_bytes())
+        if not isinstance(mapping, dict):
+            raise ValueError("primary protocol slots must be a mapping")
+        proxies = retain_primary_protocols(proxies, current["proxies"], mapping)
 
     for source_id, source_path, _fresh in extra_sources:
         real_proxies = copy.deepcopy(usable_extra(Path(source_path), source_id))

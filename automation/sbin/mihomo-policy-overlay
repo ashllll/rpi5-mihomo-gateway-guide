@@ -302,7 +302,7 @@ def domain_routes(capabilities: dict, key: str, rule_type: str, allowed_groups: 
 
 
 def apply_client_routes(config: dict, capabilities: dict, measurement: dict) -> None:
-    """Rebuild source-scoped routes from current nodes and one explicit account."""
+    """Rebuild source-scoped routes from current nodes and explicitly permitted accounts."""
     routes = capabilities.get("client_routes", {})
     if not isinstance(routes, dict):
         raise ValueError("client_routes must be a mapping")
@@ -334,7 +334,7 @@ def apply_client_routes(config: dict, capabilities: dict, measurement: dict) -> 
     policy = capabilities.get("measurement", {})
     additions = []
     names = set(parents) | set(nodes) | {"DIRECT", "REJECT", "PASS", "GLOBAL"}
-    fields = {"group", "parent_group", "account", "source_cidrs", "domains", "exact_domains"}
+    fields = {"group", "parent_group", "account", "accounts", "source_cidrs", "domains", "exact_domains"}
     for route_id, spec in routes.items():
         if (not isinstance(route_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", route_id)
                 or not isinstance(spec, dict) or set(spec) - fields):
@@ -344,12 +344,14 @@ def apply_client_routes(config: dict, capabilities: dict, measurement: dict) -> 
                 or any(c in name for c in ",\r\n()")):
             raise ValueError("invalid or conflicting client route group")
         parent = parents.get(spec.get("parent_group"))
-        account = spec.get("account")
+        accounts = spec.get("accounts", [spec.get("account")])
         if (parent is None or parent.get("type") not in {"fallback", "url-test", "select"}
-                or not isinstance(account, str) or account not in policy.get("accounts", {})):
+                or ("account" in spec and "accounts" in spec)
+                or not isinstance(accounts, list) or not accounts
+                or any(not isinstance(a, str) or a not in policy.get("accounts", {}) for a in accounts)):
             raise ValueError("client route requires an existing parent and account")
         candidates = [node for node in parent.get("proxies", []) if node in nodes
-                      and measurement["account_for"](nodes[node], policy) == account]
+                      and measurement["account_for"](nodes[node], policy) in accounts]
         if not candidates:
             raise ValueError("client route has no nodes from its permitted account")
         sources = spec.get("source_cidrs")
@@ -372,7 +374,7 @@ def apply_client_routes(config: dict, capabilities: dict, measurement: dict) -> 
             raise ValueError("client route requires at least one domain")
         rules = unique([f"AND,((SRC-IP-CIDR,{cidr}),({kind},{domain})),{name}"
                         for cidr in cidrs for kind, domain in domains])
-        # Clone health policy, never nested selectors or another account's leaves.
+        # Clone health policy, never nested selectors or unauthorized leaves.
         group = copy.deepcopy(parent)
         group.update(name=name, proxies=candidates)
         group["empty-fallback"] = "REJECT"

@@ -14,8 +14,8 @@ roles:
 client_routes:
   ai-chat:
     group: GLaDOS AI Chat
-    parent_group: GLaDOS AI Pool
-    account: glados
+    parent_group: Research + AI
+    accounts: [glados, bwb]
     source_cidrs:
     - 0.0.0.0/0
     - ::/0
@@ -303,11 +303,13 @@ download_routes:
 media_admission:
   enabled: false
 selections:
-  GLaDOS AI Pool:
+  Research + AI:
     type: fallback
     patterns:
     - ^JP-Fixed
     - ^US-Fixed
+    # Select the ByWave nodes verified for AI on this gateway.
+    - '^BWB \| US'
   GitHub API:
     type: select
     patterns:

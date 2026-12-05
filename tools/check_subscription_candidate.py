@@ -158,6 +158,14 @@ def main():
     with tempfile.TemporaryDirectory() as raw:
         root = Path(raw)
         usable = runpy.run_path(str(COMMAND))['usable_extra']
+        retain = runpy.run_path(str(COMMAND))['retain_primary_protocols']
+        old = {'name': 'Fixed', 'type': 'ss', 'port': 1}
+        new = {'name': 'Fixed', 'type': 'anytls', 'port': 2}
+        alias = dict(new, name='Fixed (AnyTLS)')
+        slots = {'Fixed': {'ss': 'Fixed', 'anytls': alias['name']}}
+        assert retain([new], [old], slots) == [old, alias]
+        assert set(n['name'] for n in retain([old], [old, alias], slots)) == {old['name'], alias['name']}
+        assert {n['name']: n for n in retain([old, alias], [old, alias], slots)} == {old['name']: old, alias['name']: alias}
         usable.__globals__['PREFIX_DIR'] = root
         source = root / 'nodes.yaml'
         names = ['ATLS Taiwan', 'old ATLS', 'atls lower']

@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "release_id": "0d42077ef6795d4b7aa83548535ec4837ac0405b65d4df23c3bd891c41051649",
+  "release_id": "fe070f1c509d681b65b39efca15777a3304a77bd5147792413afa65d012e99fe",
   "files": [
     {
       "source": "check-release.py",
@@ -128,7 +128,7 @@
     {
       "source": "policy/global-routing.example.yaml",
       "target": null,
-      "sha256": "27df40d1becdd43d887160cbbeb756636696f3cbaf9343779f63bbdd6e2b1d98"
+      "sha256": "93c01ffc45f7ffca5c22e085a730db8369eb05c0c6a17cd5b550ef91f5868db1"
     },
     {
       "source": "policy/route-defaults.yaml",
@@ -240,7 +240,7 @@
     {
       "source": "sbin/mihomo-policy-overlay",
       "target": "/usr/local/sbin/mihomo-policy-overlay",
-      "sha256": "b1179db09dbdb2a8028c3a913ef4a58675c028167e3065ff845942d1d0ef0229",
+      "sha256": "40ce819aaa4a0e8ffe449484c815c1b38120fee8f9e230cd7570329463d7f308",
       "mode": 493
     },
     {
@@ -258,7 +258,7 @@
     {
       "source": "sbin/mihomo-subscription-candidate",
       "target": "/usr/local/sbin/mihomo-subscription-candidate",
-      "sha256": "c971a59ffab57e17446c3a935ab07030f163f2bb70848bc02562797a103e2e71",
+      "sha256": "43a8f6937320c066ee232b4fd6824f0b433f5f0310920d94d4da52ad051bc4b5",
       "mode": 493
     },
     {

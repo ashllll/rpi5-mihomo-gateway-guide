@@ -14,15 +14,16 @@ PROFILE = yaml.safe_load((ROOT / 'automation/policy/global-routing.example.yaml'
 class GlobalRouting(unittest.TestCase):
     def test_global_ai_account_and_download_priority_are_idempotent(self):
         policy = copy.deepcopy(PROFILE)
-        policy['measurement'] = {'accounts': {'glados': {}, 'stt': {}}}
-        config = {'proxies': [{'name': n} for n in ['ai-node', 'bulk-node']],
-                  'proxy-groups': [{'name': 'GLaDOS AI Pool', 'type': 'fallback',
-                                    'proxies': ['ai-node', 'bulk-node'], 'url': 'https://example.com'}],
+        policy['measurement'] = {'accounts': {'glados': {}, 'bwb': {}, 'stt': {}}}
+        config = {'proxies': [{'name': n} for n in ['ai-node', 'bwb-node', 'bulk-node']],
+                  'proxy-groups': [{'name': 'Research + AI', 'type': 'fallback',
+                                    'proxies': ['ai-node', 'bwb-node', 'bulk-node'], 'url': 'https://example.com'}],
                   'rules': ['MATCH,DIRECT']}
-        measurement = {'account_for': lambda node, _: 'glados' if node['name'] == 'ai-node' else 'stt'}
+        accounts = {'ai-node': 'glados', 'bwb-node': 'bwb', 'bulk-node': 'stt'}
+        measurement = {'account_for': lambda node, _: accounts[node['name']]}
         M['apply_client_routes'](config, policy, measurement)
         group = config['proxy-groups'][-1]
-        self.assertEqual(group['proxies'], ['ai-node'])
+        self.assertEqual(group['proxies'], ['ai-node', 'bwb-node'])
         self.assertEqual(group['empty-fallback'], 'REJECT')
         rules = config['rules']
         self.assertIn('AND,((SRC-IP-CIDR,::/0),(DOMAIN-SUFFIX,openai.com)),GLaDOS AI Chat', rules)
@@ -31,6 +32,14 @@ class GlobalRouting(unittest.TestCase):
         before = copy.deepcopy(config)
         M['apply_client_routes'](config, policy, measurement)
         self.assertEqual(config, before)
+        route = policy['client_routes']['ai-chat']
+        route['account'] = 'glados'
+        with self.assertRaises(ValueError):
+            M['apply_client_routes'](copy.deepcopy(config), policy, measurement)
+        del route['accounts']
+        legacy = copy.deepcopy(config)
+        M['apply_client_routes'](legacy, policy, measurement)
+        self.assertEqual(legacy['proxy-groups'][-1]['proxies'], ['ai-node'])
         config['proxy-groups'][-1]['x-client-route-rules'].append('MATCH,DIRECT')
         with self.assertRaises(ValueError):
             M['apply_client_routes'](config, policy, measurement)
